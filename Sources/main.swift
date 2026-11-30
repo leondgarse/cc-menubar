@@ -1540,6 +1540,25 @@ final class Board: NSObject, WKScriptMessageHandler, WKNavigationDelegate, WKUID
                     }
                 }
             }
+        case "move":   // switchboard's move_session.py: copy a session's transcript to another host
+            guard let sid = b["sessionId"] as? String, let from = b["from"] as? String, let to = b["to"] as? String else { return }
+            let script = dir.appendingPathComponent("move_session.py").path
+            DispatchQueue.global().async {
+                let (_, out, err) = run("/usr/bin/env", ["python3", script, sid, from, to] + ((b["force"] as? Bool) == true ? ["--force"] : []), timeout: 300)
+                var line = out.split(separator: "\n").last.map(String.init) ?? ""
+                let obj = line.data(using: .utf8).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+                if obj == nil {
+                    let e = try? JSONSerialization.data(withJSONObject: ["ok": false, "error": String((out + err).suffix(400))])
+                    line = e.flatMap { String(data: $0, encoding: .utf8) } ?? "{\"ok\":false,\"error\":\"move failed\"}"
+                }
+                DispatchQueue.main.async {
+                    if let resume = obj?["resume"] as? String {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(resume, forType: .string)
+                    }
+                    self.web?.evaluateJavaScript("window.moveDone && window.moveDone(\(line))", completionHandler: nil)
+                }
+            }
         case "open":   // a TODO file, in its default app
             guard let path = b["path"] as? String else { return }
             let url = URL(fileURLWithPath: path).standardizedFileURL
