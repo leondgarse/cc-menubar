@@ -1534,7 +1534,13 @@ final class Board: NSObject, WKScriptMessageHandler, WKNavigationDelegate, WKUID
                 let (code, out, err) = run("/usr/bin/env", ["python3", script] + args, timeout: 120)
                 DispatchQueue.main.async {
                     self.web?.evaluateJavaScript("window.tasksChanged && window.tasksChanged()", completionHandler: nil)
-                    if cmd == "send" || code != 0 {
+                    guard cmd == "send" || code != 0 else { return }
+                    // the page shows a send's result itself (a short note; a failure stays on its doing box);
+                    // an older page without window.taskResult gets the alert
+                    let res: [String: Any] = ["args": args, "ok": code == 0, "out": String((code == 0 ? out : out + err).suffix(600))]
+                    let json = (try? JSONSerialization.data(withJSONObject: res)).flatMap { String(data: $0, encoding: .utf8) } ?? "null"
+                    self.web?.evaluateJavaScript("!!(window.taskResult && window.taskResult(\(json)))") { shown, _ in
+                        if (shown as? Bool) == true { return }
                         let a = NSAlert(); a.messageText = code == 0 ? "Sent" : "tasks \(cmd) failed"
                         a.informativeText = String((out + err).suffix(600)); a.runModal()
                     }
