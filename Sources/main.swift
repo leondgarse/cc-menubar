@@ -1565,6 +1565,23 @@ final class Board: NSObject, WKScriptMessageHandler, WKNavigationDelegate, WKUID
                     self.web?.evaluateJavaScript("window.moveDone && window.moveDone(\(line))", completionHandler: nil)
                 }
             }
+        case "insights":   // switchboard's insights/insights.py; the page waits on window.insightsResult({id, ok, out, error})
+            guard let args = b["args"] as? [String], let cmd = args.first,
+                  ["state", "run", "sync", "preview", "apply", "deny", "keep"].contains(cmd) else { return }
+            let id = b["id"] ?? 0
+            let script = dir.appendingPathComponent("insights/insights.py").path
+            DispatchQueue.global().async {
+                let (code, out, err) = run("/usr/bin/env", ["python3", script] + args, timeout: 300)
+                // JSON when it printed JSON (sync diff prints plain text)
+                let parsed: Any = out.data(using: .utf8).flatMap { try? JSONSerialization.jsonObject(with: $0, options: [.fragmentsAllowed]) } ?? out
+                let lastErr = err.split(separator: "\n").last.map(String.init) ?? "failed"
+                let res: [String: Any] = ["id": id, "ok": code == 0, "out": code == 0 ? parsed : NSNull(),
+                                          "error": code == 0 ? "" : String(lastErr.suffix(300))]
+                let json = (try? JSONSerialization.data(withJSONObject: res)).flatMap { String(data: $0, encoding: .utf8) } ?? "null"
+                DispatchQueue.main.async {
+                    self.web?.evaluateJavaScript("window.insightsResult && window.insightsResult(\(json))", completionHandler: nil)
+                }
+            }
         case "open":   // a TODO file, in its default app
             guard let path = b["path"] as? String else { return }
             let url = URL(fileURLWithPath: path).standardizedFileURL
