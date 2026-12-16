@@ -355,20 +355,27 @@ func writeSnapshot(_ results: [HostResult]) -> String {
 // MARK: - switchboard room (optional)
 // Unread message counts per Claude session from the switchboard room server, if ~/.config/switchboard/room.json exists.
 
-/// The room server's /state: links, sessions, recent messages and unread counts. nil when not configured or unreachable.
-func fetchRoomState() -> (unread: [String: Int], polling: Set<String>, json: String)? {
+/// Read a saved Room server. Keep the selector available even if that server is down.
+func fetchRoomState(server: String? = nil) -> (unread: [String: Int], polling: Set<String>, json: String)? {
     let url = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".config/switchboard/room.json")
     guard let d = try? Data(contentsOf: url),
-          let c = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
-          let base = c["url"] as? String, let token = c["token"] as? String else { return nil }
-    let (code, out, _) = run("/usr/bin/curl", ["-s", "--max-time", "3", "-H", "Authorization: Bearer \(token)",
+          let c = try? JSONSerialization.jsonObject(with: d) as? [String: Any] else { return nil }
+    let active = c["active"] as? String ?? "default"
+    let name = server ?? active
+    let servers = c["servers"] as? [String: [String: Any]] ?? [:]
+    guard let entry = name == active ? c : servers[name],
+          let base = entry["url"] as? String, let token = entry["token"] as? String else { return nil }
+    let (code, out, _) = run("/usr/bin/curl", ["-fs", "--max-time", "3", "-H", "Authorization: Bearer \(token)",
                                               base.trimmingCharacters(in: CharacterSet(charactersIn: "/")) + "/state"], timeout: 5)
-    guard code == 0, var j = try? JSONSerialization.jsonObject(with: Data(out.utf8)) as? [String: Any] else { return nil }
+    var j = (try? JSONSerialization.jsonObject(with: Data(out.utf8)) as? [String: Any]) ?? [:]
+    j["ok"] = code == 0 && j["messages"] != nil
+    j["active"] = active
+    j["server"] = name
+    j["servers"] = Set(servers.keys).union([active]).sorted()
     let unread = (j["unread"] as? [String: Any] ?? [:]).compactMapValues { ($0 as? NSNumber)?.intValue }
     // sessions with `room listen` or `room wait` running (servers before room 0.1.5 don't report it)
     let polling = Set((j["sessions"] as? [[String: Any]] ?? []).compactMap { s -> String? in
         ((s["polling"] as? [Any])?.isEmpty == false) ? s["id"] as? String : nil })
-    j["ok"] = true
     guard let d = try? JSONSerialization.data(withJSONObject: j) else { return nil }
     return (unread, polling, String(decoding: d, as: UTF8.self))
 }
@@ -1514,6 +1521,14 @@ final class Board: NSObject, WKScriptMessageHandler, WKNavigationDelegate, WKUID
     func userContentController(_ c: WKUserContentController, didReceive m: WKScriptMessage) {
         guard let b = m.body as? [String: Any], let action = b["action"] as? String else { return }
         switch action {
+        case "room":
+            guard let name = b["server"] as? String, let id = b["id"] as? Int else { return }
+            DispatchQueue.global().async {
+                let state = fetchRoomState(server: name)?.json ?? "null"
+                DispatchQueue.main.async {
+                    self.web?.evaluateJavaScript("window.roomResult && window.roomResult(\(id), \(state))", completionHandler: nil)
+                }
+            }
         case "activate":
             if let host = b["host"] as? String, let sid = b["sessionId"] as? String { app?.activateSession(host: host, sessionId: sid) }
         case "save":
