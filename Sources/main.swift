@@ -411,7 +411,7 @@ struct UsageWindow { let pct: Double; let resetsAt: Date }
 
 let usageURL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".cache/cc-menubar/usage.json")
 
-/// Usage from hosts (or this Mac's file), picking the largest usage percentage across servers.
+/// Per active window, use the latest Codex observation or the highest Claude percentage.
 /// Assumes all hosts use the same Claude account.
 func readUsage(_ results: [HostResult], tool: String = "cc") -> (fiveHour: UsageWindow?, weekly: UsageWindow?, updated: Date?, source: String?) {
     var candidates = results.compactMap { r in (tool == "codex" ? r.codexUsage : r.usage).map { ($0.json, $0.time, r.host.name) } }
@@ -421,7 +421,6 @@ func readUsage(_ results: [HostResult], tool: String = "cc") -> (fiveHour: Usage
         candidates.append((d, m, "this Mac"))
     }
     if candidates.isEmpty { return (nil, nil, nil, nil) }
-    if tool == "codex", let newest = candidates.max(by: { $0.1 < $1.1 }) { candidates = [newest] }
 
     struct WindowReading {
         let window: UsageWindow
@@ -440,18 +439,15 @@ func readUsage(_ results: [HostResult], tool: String = "cc") -> (fiveHour: Usage
                   let p = (w["used_percentage"] as? NSNumber)?.doubleValue,
                   let r = (w["resets_at"] as? NSNumber)?.doubleValue else { continue }
             let reset = Date(timeIntervalSince1970: r)
-            let pct = reset < now ? 0.0 : p
-            readings.append(WindowReading(window: UsageWindow(pct: pct, resetsAt: reset), time: time, source: source))
+            guard reset > now else { continue }
+            let observed = (w["observed_at"] as? NSNumber).map { Date(timeIntervalSince1970: $0.doubleValue) } ?? time
+            readings.append(WindowReading(window: UsageWindow(pct: p, resetsAt: reset), time: observed, source: source))
         }
         return readings
     }
 
     func isLessThan(_ a: WindowReading, _ b: WindowReading) -> Bool {
-        let aExpired = a.window.resetsAt < now
-        let bExpired = b.window.resetsAt < now
-        if aExpired != bExpired {
-            return aExpired && !bExpired
-        }
+        if tool == "codex" { return a.time < b.time }
         if a.window.pct != b.window.pct {
             return a.window.pct < b.window.pct
         }
@@ -514,6 +510,8 @@ func readAgyUsage(_ results: [HostResult]) -> AgyUsage {
     }
 
     let isoFormatter = ISO8601DateFormatter()
+    let fractional = ISO8601DateFormatter()
+    fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
     let now = Date()
 
     func parseBucket(_ k: String) -> [BucketReading] {
@@ -523,28 +521,28 @@ func readAgyUsage(_ results: [HostResult]) -> AgyUsage {
                   let q = j["quota"] as? [String: Any],
                   let b = q[k] as? [String: Any],
                   let rem = (b["remaining_fraction"] as? NSNumber)?.doubleValue else { continue }
-            let resetDate: Date? = {
-                if let s = b["reset_time"] as? String {
-                    return isoFormatter.date(from: s)
-                }
-                return nil
-            }()
+            let observed = (b["observed_at"] as? NSNumber).map { Date(timeIntervalSince1970: $0.doubleValue) } ?? time
+            var resetDate: Date?
+            if let raw = b["reset_time"] {
+                guard let value = raw as? String,
+                      let reset = isoFormatter.date(from: value) ?? fractional.date(from: value),
+                      reset > now else { continue }
+                resetDate = reset
+            } else if now.timeIntervalSince(observed) >= (k.hasSuffix("-5h") ? 18000 : 604800) {
+                continue
+            }
             let disabled = (b["disabled"] as? Bool) ?? false
-            let isExpired = (resetDate != nil && resetDate! < now)
-            let effRem = isExpired ? 1.0 : max(0.0, min(1.0, rem))
-            let usedPct = max(0.0, min(100.0, (1.0 - effRem) * 100.0))
+            let effRem = max(0.0, min(1.0, rem))
+            let usedPct = ((1.0 - effRem) * 100.0).rounded(.toNearestOrEven)
             let bucket = AgyBucket(usedPct: usedPct, remainingFraction: effRem, resetsAt: resetDate, disabled: disabled)
-            readings.append(BucketReading(bucket: bucket, time: time, source: source))
+            readings.append(BucketReading(bucket: bucket, time: observed, source: source))
         }
         return readings
     }
 
     func isLessThan(_ a: BucketReading, _ b: BucketReading) -> Bool {
-        let aExp = (a.bucket.resetsAt != nil && a.bucket.resetsAt! < now)
-        let bExp = (b.bucket.resetsAt != nil && b.bucket.resetsAt! < now)
-        if aExp != bExp {
-            return aExp && !bExp
-        }
+        if a.bucket.resetsAt == nil { return b.bucket.resetsAt != nil || a.time < b.time }
+        if b.bucket.resetsAt == nil { return false }
         if a.bucket.usedPct != b.bucket.usedPct {
             return a.bucket.usedPct < b.bucket.usedPct
         }
@@ -1010,7 +1008,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 let pct = w?.pct ?? 0
                 if i > 0 { t.append(NSAttributedString(string: "  ")) }
                 t.append(NSAttributedString(string: label + " ", attributes: [.font: boldFont, .foregroundColor: NSColor.labelColor]))
-                t.append(NSAttributedString(string: "\(Int(pct))%", attributes: [.foregroundColor: usageColor(pct)]))
+                t.append(NSAttributedString(string: w.map { String(Int($0.pct)) + "%" } ?? "?", attributes: [.foregroundColor: usageColor(pct)]))
             }
             if hasCC {
                 t.append(NSAttributedString(string: hostGap))
@@ -1165,7 +1163,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     .font: NSFont.systemFont(ofSize: 12, weight: .semibold),
                     .foregroundColor: NSColor.labelColor
                 ])
-                a.append(NSAttributedString(string: "\(Int(pct))%", attributes: [
+                a.append(NSAttributedString(string: w.map { String(Int($0.pct)) + "%" } ?? "?", attributes: [
                     .foregroundColor: usageColor(pct),
                     .font: NSFont.systemFont(ofSize: 12, weight: .bold)
                 ]))
@@ -1180,7 +1178,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
             if let up = u.updated {
                 let ui = NSMenuItem(title: "", action: nil, keyEquivalent: "")
-                ui.attributedTitle = NSAttributedString(string: "Usage as of \(ago(up)) ago, from \(u.source ?? "?") (updates when a session gets a reply)",
+                ui.attributedTitle = NSAttributedString(string: "Claude status line as of \(ago(up)) ago, from \(u.source ?? "?") (updates when a session gets a reply)",
                                                         attributes: [.foregroundColor: menuSecondaryColor, .font: NSFont.systemFont(ofSize: 11)])
                 ui.isEnabled = true
                 menu.addItem(ui)
@@ -1418,17 +1416,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 // A read-only diagnostic path also verifies the packaged remote collectors.
 if CommandLine.arguments.contains("--once") {
     let config = loadConfig()
-    for host in config.hosts {
-        let result = collect(host)
+    let results = config.hosts.map(collect)
+    for result in results {
+        let host = result.host
         if let error = result.error { print("[\(host.name)] \(error)"); continue }
         print("[\(host.name)] \(result.sessions.count) sessions")
         for session in result.sessions where config.shows(sessionTool(session)) {
             print("  \(sessionTool(session)) \(session.name) \(session.status) \(ago(session.statusSince))")
         }
-        let usage = readUsage([result], tool: "codex")
-        if config.shows("codex") && usage.updated != nil {
-            print("  Codex usage: 5h \(usage.fiveHour.map { String(Int($0.pct)) + "%" } ?? "?")  wk \(usage.weekly.map { String(Int($0.pct)) + "%" } ?? "?")")
-        }
+    }
+    let usage = readUsage(results, tool: "codex")
+    if config.shows("codex") && usage.updated != nil {
+        print("  Codex usage: 5h \(usage.fiveHour.map { String(Int($0.pct)) + "%" } ?? "?")  wk \(usage.weekly.map { String(Int($0.pct)) + "%" } ?? "?")")
+    }
+    if config.shows("cc") {
+        let cc = readUsage(results)
+        print("  Claude usage: 5h \(cc.fiveHour.map { String(Int($0.pct)) + "%" } ?? "?")  wk \(cc.weekly.map { String(Int($0.pct)) + "%" } ?? "?")")
+    }
+    if config.shows("agy") {
+        let usage = readAgyUsage(results)
+        print("  AGY usage: gem \(usage.geminiPct.map { String(Int($0)) + "%" } ?? "?")  arg \(usage.argonPct.map { String(Int($0)) + "%" } ?? "?")  3p \(usage.tpPct.map { String(Int($0)) + "%" } ?? "?")")
     }
     exit(0)
 }

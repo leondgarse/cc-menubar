@@ -555,8 +555,6 @@ def read_usage(
     if not candidates:
         return None, None, None, None
 
-    if tool == "codex":
-        candidates = [max(candidates, key=lambda c: c[1])]
     now = time.time()
 
     def parse_window(k: str) -> List[Tuple[UsageWindow, float, str]]:
@@ -573,16 +571,17 @@ def read_usage(
                 if not isinstance(p, (int, float)) or not isinstance(r, (int, float)):
                     continue
                 r_float = float(r)
-                pct = 0.0 if r_float < now else float(p)
-                readings.append((UsageWindow(pct=pct, resetsAt=r_float), ts, src))
+                if r_float <= now:
+                    continue
+                observed = float(w.get("observed_at", ts))
+                readings.append((UsageWindow(pct=float(p), resetsAt=r_float), observed, src))
             except Exception:
                 continue
         return readings
 
     def sort_key(item: Tuple[UsageWindow, float, str]):
         w, ts, _ = item
-        expired = w.resetsAt < now
-        return (0 if expired else 1, w.pct, ts)
+        return (ts,) if tool == "codex" else (w.pct, ts)
 
     five_h_readings = parse_window("five_hour")
     weekly_readings = parse_window("seven_day")
@@ -680,30 +679,30 @@ def read_agy_usage(results: List[HostResult]) -> AgyUsage:
                 rem_val = float(rem)
                 resets_at = None
                 rt = b.get("reset_time")
-                if isinstance(rt, str):
-                    try:
-                        resets_at = datetime.datetime.fromisoformat(rt.replace("Z", "+00:00")).timestamp()
-                    except Exception:
-                        pass
+                observed = float(b.get("observed_at", ts))
+                if rt is not None:
+                    resets_at = datetime.datetime.fromisoformat(rt.replace("Z", "+00:00")).timestamp()
+                    if resets_at <= now:
+                        continue
+                elif now - observed >= (18000 if k.endswith("-5h") else 604800):
+                    continue
                 disabled = bool(b.get("disabled", False))
-                is_expired = resets_at is not None and resets_at < now
-                eff_rem = 1.0 if is_expired else max(0.0, min(1.0, rem_val))
-                used_pct = max(0.0, min(100.0, (1.0 - eff_rem) * 100.0))
+                eff_rem = max(0.0, min(1.0, rem_val))
+                used_pct = round((1.0 - eff_rem) * 100.0)
                 bucket = AgyBucket(
                     used_pct=used_pct,
                     remaining_fraction=eff_rem,
                     resets_at=resets_at,
                     disabled=disabled,
                 )
-                readings.append((bucket, ts, src))
+                readings.append((bucket, observed, src))
             except Exception:
                 continue
         return readings
 
     def sort_key(item: Tuple[AgyBucket, float, str]):
         b, ts, _ = item
-        expired = b.resets_at is not None and b.resets_at < now
-        return (0 if expired else 1, b.used_pct, ts)
+        return (b.resets_at is not None, b.used_pct if b.resets_at is not None else 0, ts)
 
     g5_list = parse_bucket("gemini-5h")
     gwk_list = parse_bucket("gemini-weekly")
@@ -1308,10 +1307,10 @@ def run_tray_app() -> int:
                 menu.append(Gtk.SeparatorMenuItem())
                 if updated is not None or any(r.hook == "installed" for r in self.results):
                     for label, w in (("Claude 5-hour", five_h), ("Claude weekly", weekly)):
-                        pct = int(w.pct) if w else 0
+                        pct = f"{int(w.pct)}%" if w else "?"
                         note = f"resets in {until_string(w.resetsAt)}" if w else "no data"
                         menu.append(
-                            self._make_item(f"{label} usage   {pct}%   ({note})", sensitive=False)
+                            self._make_item(f"{label} usage   {pct}   ({note})", sensitive=False)
                         )
                     if updated is not None:
                         menu.append(

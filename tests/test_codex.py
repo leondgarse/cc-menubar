@@ -76,6 +76,31 @@ class CodexTests(unittest.TestCase):
             path.write_text(record('event_msg', {'type': 'token_count'}))
             self.assertEqual(probe.activity_and_limits(path)[0], 'unknown')
 
+    @patch.object(probe.subprocess, 'run')
+    def test_shared_daemon_separate_panes(self, run):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            index = root / 'session_index.jsonl'
+            index.write_text(''.join(json.dumps(dict(id=cid, thread_name=name)) + '\n'
+                                     for cid, name in [('a', 'Old'), ('b', 'Review'), ('a', 'Fix pane')]))
+            live = {'a': 123, 'b': 123}
+            rows = {cid: ('', '/tmp/project', 'Initial prompt') for cid in live}
+            run.return_value.stdout = (
+                '%12\tcodex\t/tmp/project\t⠧ Fix pane | project\n'
+                '%2\tcodex\t/tmp/project\tReview | project\n'
+                '%3\tzsh\t/tmp/project\tReview | project\n'
+                '%4\tcodex\t/other/project\tReview | project\n'
+                '%5\tcodex\t/tmp/project\tOld | project\n')
+            self.assertEqual(probe.codex_panes(root, live, rows), {'a': '%12', 'b': '%2'})
+            run.return_value.stdout += '%6\tcodex\t/tmp/project\tReview | project\n'
+            self.assertEqual(probe.codex_panes(root, live, rows), {'a': '%12'})
+            index.write_text(index.read_text() + '{"id":"b","thread_name":"Fix pane"}\n')
+            self.assertEqual(probe.codex_panes(root, live, rows), {})
+
+    @patch.object(probe.subprocess, 'run', side_effect=FileNotFoundError)
+    def test_missing_tmux(self, run):
+        self.assertEqual(probe.codex_panes(ROOT, {'a': 123}, {'a': ('', '/tmp', 'Fix')}), {})
+
     def test_stale_lock_is_not_presence(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -84,7 +109,9 @@ class CodexTests(unittest.TestCase):
             (locks / 'closed.lock').touch()
             self.assertEqual(probe.live_writers(root), {})
 
-    def test_collector_excludes_closed_sessions_and_normalizes_quota(self):
+    @patch.object(probe.subprocess, 'run')
+    def test_collector_excludes_closed_sessions_and_normalizes_quota(self, run):
+        run.return_value.stdout = '%9\tcodex\t/tmp/project\tTitle | project\n'
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             path = root / 'live.jsonl'
@@ -95,7 +122,7 @@ class CodexTests(unittest.TestCase):
             with sqlite3.connect(root / 'state_5.sqlite') as db:
                 db.execute('CREATE TABLE threads(id, rollout_path, cwd, title, archived, updated_at)')
                 db.executemany('INSERT INTO threads VALUES(?,?,?,?,0,1)',
-                               [('live', str(path), '/tmp/project', 'Title\nline'), ('closed', str(path), '/tmp/old', 'Old')])
+                               [('live', str(path), '/tmp/project', 'Title'), ('closed', str(path), '/tmp/old', 'Old')])
             output = io.StringIO()
             with patch.dict(os.environ, CODEX_HOME=tmp), patch.object(probe, 'live_writers', return_value={'live': 123}), contextlib.redirect_stdout(output):
                 probe.collect()
@@ -104,8 +131,46 @@ class CodexTests(unittest.TestCase):
             session = json.loads(lines[0].split('\t')[0])
             self.assertEqual(session['entrypoint'], 'codex')
             self.assertEqual(session['status'], 'busy')
-            self.assertIsNone(session['tmux'])
+            self.assertEqual(session['tmux'], '%9')
             self.assertEqual(json.loads(lines[1].split('\t')[2])['rate_limits']['five_hour']['used_percentage'], 23)
+
+    def test_partial_codex_updates(self):
+        now = probe.timestamp('2026-11-12T10:10:00Z')
+
+        def event(minute, limit_id='codex', **windows):
+            return record('event_msg', dict(type='token_count', rate_limits=dict(limit_id=limit_id, **windows)),
+                          f'2026-11-12T10:{minute:02d}:00Z')
+
+        def window(minutes, pct, reset=now+500):
+            return dict(window_minutes=minutes, used_percent=pct, resets_at=reset)
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(probe.time, 'time', return_value=now):
+            path = Path(tmp) / 'live.jsonl'
+            path.write_text(event(1, primary=window(300, 40), secondary=window(10080, 30)) +
+                            event(2, primary=window(300, 41)) +
+                            event(3, secondary=window(10080, 99, now-1)) +
+                            event(4, 'premium', primary=window(300, 100)) +
+                            record('event_msg', {'type': 'task_complete'}, '2026-11-12T10:05:00Z'))
+            _, _, limits = probe.activity_and_limits(path)
+            self.assertEqual(limits['five_hour']['used_percentage'], 41)
+            self.assertEqual(limits['seven_day']['used_percentage'], 30)
+            remote = app.HostResult(app.HostConfig('remote'), codex_usage=(
+                json.dumps({'rate_limits': limits}).encode(), now))
+            local = app.HostResult(app.HostConfig('local'), codex_usage=(
+                json.dumps({'rate_limits': {'seven_day': dict(used_percentage=31, resets_at=now+500)}}).encode(),
+                now-510))
+            five, week, _, _ = app.read_usage([local, remote], tool='codex')
+            self.assertEqual((five.pct, week.pct), (41, 31))
+
+    def test_agy_expired_and_fractional_resets(self):
+        quota = {'gemini-weekly': dict(remaining_fraction=0.1, reset_time='2020-01-01T00:00:00.123Z'),
+                 'gemini-5h': dict(remaining_fraction=0.94414175, reset_time='2099-01-01T00:00:00.123Z'),
+                 '3p-5h': dict(remaining_fraction=1, observed_at=time.time()-20000)}
+        host = app.HostResult(app.HostConfig('local'), agy_usage=(json.dumps({'quota': quota}).encode(), time.time()))
+        usage = app.read_agy_usage([host])
+        self.assertIsNone(usage.gemini_weekly)
+        self.assertIsNone(usage.tp_5h)
+        self.assertEqual(usage.gemini_pct, 6)
 
     def test_tool_separation_and_latest_quota(self):
         sessions = [app.Session('local', None, kind, kind, 'busy', None, '', '/tmp', time.time(), kind)

@@ -2,6 +2,8 @@
 
 macOS and Linux menu bar monitor for running **Claude Code**, **Antigravity CLI (`agy`)**, and **Codex** sessions, locally and on SSH servers.
 
+![cc-menubar on macOS showing Claude Code, Antigravity, and Codex usage and session status across hosts, with the local session list open](assets/cc-menubar-macos.png)
+
 It reads:
 - Claude Code's session registry (`~/.claude/sessions/<pid>.json`)
 - Antigravity CLI's active presence locks (`~/.gemini/antigravity-cli/presence/*.lock`), SQLite conversation summaries (`conversation_summaries.db`), and step transcripts (`transcript.jsonl`)
@@ -36,13 +38,14 @@ Your 5-hour and weekly usage come first, then one segment per host, in config or
 - Times are cyan. `host 0` means the host has no sessions; `host ⚠︎` means it couldn't be reached.
 
 Click a session to switch tmux to its pane (locally, or over SSH on the remote's tmux server) and bring
-`terminalApp` to the front. A session with no tmux pane copies a `claude --resume` command instead
-(wrapped in `ssh -t` for a remote one).
+`terminalApp` to the front. If the app cannot identify a pane, it copies the tool’s resume
+command (wrapped in `ssh -t` for a remote session).
 You get a notification when a session goes from working to idle.
 
-Codex sessions copy `codex resume <session-id>` when clicked. A shared Codex daemon can serve
-several clients, so its tmux pane cannot reliably identify a session's terminal. Codex activity is
-inferred from task-start, completion, and abort events; approval waits are currently shown as
+Codex can share a single daemon across terminals. The app matches the working directory and
+thread name from `$CODEX_HOME/session_index.jsonl` (or the stored title) to a tmux pane running
+`codex`. If the match is missing or ambiguous, clicking copies `codex resume <session-id>`.
+Codex activity is inferred from task-start, completion, and abort events; approval waits are currently shown as
 working. Missing activity events show `unknown`. Only sessions with an open writer-lock file are
 listed, so saved conversations and stale lock files do not appear as running sessions.
 Codex collection needs Python 3 and, on macOS, `lsof` on each host. These local file formats are
@@ -63,15 +66,24 @@ it after you confirm. Or from a shell:
 This sets `statusLine` in `~/.claude/settings.json` (backup saved as `settings.json.bak-cc-menubar`)
 and leaves an existing, different status line alone.
 
-Claude Code only sends usage after a session gets a reply, so each host's file updates when a session
-there is used. The app fetches the file from every host and shows the newest one, so work on any server
-keeps the numbers current. This assumes all hosts use the same Claude account. Only shown for Claude
-subscription accounts.
+Claude usage comes from Claude Code’s status line. It can lag the Claude app or website and
+differ slightly from `/usage`. Opening and closing `/usage` in Claude Code can refresh the hook.
+With Python 3, the hook keeps the highest unexpired reading for each window across sessions,
+so a stale or weekly-only update cannot erase a newer reading. Without Python 3 the hook saves
+the latest snapshot. The menu bar combines hosts using the highest unexpired percentage per
+window, assuming one shared Claude subscription. A missing or expired window shows `?`.
+Rerun the installer on each host to update an older hook.
 
-Codex usage needs no status line hook: the app reads the latest quota snapshot from recent
-rollout logs, including 5-hour and weekly usage and reset times. It updates during Codex activity;
-the dropdown shows its age and source host. This assumes the same Codex account across hosts.
-Unavailable windows show `?`; after a window resets, the dropdown notes that a new reading is pending.
+Codex reads recent rollout logs during polling. For each window, it uses the newest unexpired
+account reading across hosts. A partial update only changes the windows it reports. Separate
+limits such as premium credits are ignored. The dropdown identifies the most recent contributing
+host. This assumes the same Codex account across hosts.
+
+AGY sends quota data to the same status line hook. With Python 3 the hook preserves unexpired
+readings across partial updates. The menu bar rounds usage to the nearest percent and prefers
+weekly usage when available. For quotas without a reset time, the app uses the latest undated
+reading only when no active dated reading exists, for at most the length of that window.
+Expired readings disappear until the tool provides new data.
 
 ## Config: `~/.config/cc-menubar/config.json`
 
